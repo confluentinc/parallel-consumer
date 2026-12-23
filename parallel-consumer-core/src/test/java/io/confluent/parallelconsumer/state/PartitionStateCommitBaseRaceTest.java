@@ -66,4 +66,45 @@ class PartitionStateCommitBaseRaceTest {
         // offset 15 is still incomplete
         assertThat(decoded.getIncompleteOffsets()).contains(15L);
     }
+
+    /**
+     * Same interleaving, but with in-order completion (as with PARTITION ordering): everything up to the highest
+     * succeeded offset is complete, so the encoded range is empty and a moving base can't shift anything.
+     */
+    @Test
+    void inOrderCompletionMidCommitDoesNotSkipOffsets() throws Exception {
+        // 9 and below committed, 10..12 polled and in flight
+        var offsetData = new HighestOffsetAndIncompletes(Optional.of(9L), new TreeSet<>());
+
+        var state = new PartitionState<String, String>(0, mu.getModule(), tp, offsetData) {
+            int calls = 0;
+
+            @Override
+            protected long getOffsetToCommit() {
+                calls++;
+                if (calls == 2) {
+                    // simulate the control thread completing 10 and 11 (in order) after encoding
+                    onSuccess(10L);
+                    onSuccess(11L);
+                }
+                return super.getOffsetToCommit();
+            }
+        };
+        for (long offset = 10; offset <= 12; offset++) {
+            state.addNewIncompleteRecord(new ConsumerRecord<>(tp.topic(), tp.partition(), offset, "k", "v"));
+        }
+
+        OffsetAndMetadata committed = state.createOffsetAndMetadata();
+
+        HighestOffsetAndIncompletes decoded = OffsetMapCodecManager.deserialiseIncompleteOffsetMapFromBase64(committed.offset(), committed.metadata());
+        var nextOwner = new PartitionState<String, String>(1, mu.getModule(), tp, decoded);
+
+        // 12 is still in flight and 13+ were never polled - none may be considered complete
+        for (long offset = 12; offset <= 20; offset++) {
+            var rec = new ConsumerRecord<>(tp.topic(), tp.partition(), offset, "k", "v");
+            assertWithMessage("offset %s skipped - committed: %s, decoded: %s", offset, committed, decoded)
+                    .that(nextOwner.isRecordPreviouslyCompleted(rec))
+                    .isFalse();
+        }
+    }
 }
